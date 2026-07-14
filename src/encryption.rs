@@ -808,7 +808,20 @@ pub fn decrypt_object(state: &EncryptionState, obj_id: ObjectId, obj: &mut Objec
             return Ok(());
         }
         Object::Dictionary(objects) => {
-            for (_, obj) in objects.iter_mut() {
+            // A signature's Contents is computed over its ByteRange and is therefore
+            // excluded from document encryption (ISO 32000). Do not attempt to
+            // decrypt it: signature bytes are not necessarily a padded AES block.
+            let is_signature = objects
+                .get(b"Type")
+                .and_then(|object| object.as_name())
+                .map(|kind| kind == b"Sig" || kind == b"DocTimeStamp")
+                .unwrap_or(false)
+                || objects.get(b"ByteRange").is_ok();
+
+            for (key, obj) in objects.iter_mut() {
+                if is_signature && key.as_slice() == b"Contents" {
+                    continue;
+                }
                 decrypt_object(state, obj_id, obj)?;
             }
 
@@ -852,7 +865,7 @@ mod tests {
     use super::rc4::Rc4;
     use crate::creator::tests::create_document;
     use crate::encryption::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
-    use crate::{EncryptionState, EncryptionVersion, Permissions};
+    use crate::{Dictionary, EncryptionState, EncryptionVersion, Object, Permissions, StringFormat};
     use rand::RngExt as _;
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -939,6 +952,39 @@ mod tests {
 
         assert!(document.encrypt(&state).is_ok());
         assert!(document.decrypt("user").is_ok());
+    }
+
+    #[test]
+    fn decrypt_signature_contents_is_skipped() {
+        let document = create_document();
+        let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
+        let version = EncryptionVersion::V4 {
+            document: &document,
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "owner",
+            user_password: "user",
+            permissions: Permissions::all(),
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        let contents = b"un-padded signature bytes".to_vec();
+        let mut dictionary = Dictionary::new();
+        dictionary.set("Type", "Sig");
+        dictionary.set("ByteRange", vec![0.into(), 1.into(), 2.into(), 3.into()]);
+        dictionary.set("Contents", Object::String(contents.clone(), StringFormat::Hexadecimal));
+
+        let mut signature = Object::Dictionary(dictionary);
+        super::decrypt_object(&state, (1, 0), &mut signature).unwrap();
+
+        let Object::Dictionary(dictionary) = signature else {
+            panic!("signature must remain a dictionary");
+        };
+        assert_eq!(
+            dictionary.get(b"Contents").unwrap(),
+            &Object::String(contents, StringFormat::Hexadecimal)
+        );
     }
 
     #[test]
